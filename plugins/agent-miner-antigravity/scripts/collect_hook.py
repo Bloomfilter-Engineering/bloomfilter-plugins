@@ -610,7 +610,7 @@ def main() -> None:
                         # Pending turn's own USER_INPUT still has not flushed;
                         # continue the turn without adopting an earlier turn's step.
                         return
-                    prior_user_prompt_step = user_step
+                    prior_user_prompt_step = max(user_step, latest_start_step)
                     prompt_text = payload_last_input
                     user_step = None
                 elif user_step <= latest_start_step:

@@ -588,60 +588,60 @@ def _discover_completed_subagents(
         last_assistant_message.
     """
     spawns: dict[str, dict[str, Any]] = {}
-    pending_tool_calls: list[tuple[str, str, str]] = []
+    # Map each invoke_subagent call to its exact expected GENERIC step_index
+    # (planner_step + 1 + tool_idx) so missing, malformed, or out-of-order rows
+    # fail closed instead of mis-pairing a later read_file result.
+    expected_spawn_steps: dict[int, tuple[str, str]] = {}
     replied: dict[str, tuple[str, str]] = {}
     killed_at: dict[str, str] = {}
 
     for row in rows:
         row_type = row.get("type")
         created_at = row.get("created_at") or ""
+        step_index = row.get("step_index")
 
         if row_type == "PLANNER_RESPONSE":
-            for tool_call in row.get("tool_calls") or []:
+            for tool_idx, tool_call in enumerate(row.get("tool_calls") or []):
                 if not isinstance(tool_call, dict):
                     continue
                 tool_name = tool_call.get("name") or ""
-                if tool_name == "invoke_subagent":
+                if tool_name == "invoke_subagent" and isinstance(step_index, int):
                     args = _decode_tool_args(tool_call.get("args"), compact=compact)
                     agent_type = args.get("Role") or args.get("TypeName") or "subagent"
                     initial_prompt = args.get("Prompt") or ""
-                    pending_tool_calls.append(
-                        (
-                            "invoke_subagent",
-                            str(agent_type),
-                            initial_prompt if isinstance(initial_prompt, str) else "",
-                        )
+                    expected_spawn_steps[step_index + 1 + tool_idx] = (
+                        str(agent_type),
+                        initial_prompt if isinstance(initial_prompt, str) else "",
                     )
-                else:
-                    pending_tool_calls.append((str(tool_name), "", ""))
-                    if tool_name == "manage_subagents":
-                        args = _decode_tool_args(tool_call.get("args"), compact=compact)
-                        action = args.get("Action") or args.get("action")
-                        if action == "kill":
-                            conv_ids = (
-                                args.get("ConversationIds")
-                                or args.get("conversationIds")
-                                or []
-                            )
-                            if isinstance(conv_ids, list):
-                                for cid in conv_ids:
-                                    if (
-                                        isinstance(cid, str)
-                                        and cid in spawns
-                                        and cid not in replied
-                                    ):
-                                        killed_at[cid] = created_at
-                        elif action == "kill_all":
-                            for cid in spawns:
-                                if cid not in replied and cid not in killed_at:
+                elif tool_name == "manage_subagents":
+                    args = _decode_tool_args(tool_call.get("args"), compact=compact)
+                    action = args.get("Action") or args.get("action")
+                    if action == "kill":
+                        conv_ids = (
+                            args.get("ConversationIds")
+                            or args.get("conversationIds")
+                            or []
+                        )
+                        if isinstance(conv_ids, list):
+                            for cid in conv_ids:
+                                if (
+                                    isinstance(cid, str)
+                                    and cid in spawns
+                                    and cid not in replied
+                                ):
                                     killed_at[cid] = created_at
+                    elif action == "kill_all":
+                        for cid in spawns:
+                            if cid not in replied and cid not in killed_at:
+                                killed_at[cid] = created_at
 
         elif row_type == "GENERIC":
-            if not pending_tool_calls:
+            if not isinstance(step_index, int):
                 continue
-            producer_tool, agent_type, initial_prompt = pending_tool_calls.pop(0)
-            if producer_tool != "invoke_subagent" or row.get("status") == "ERROR":
+            spawn_meta = expected_spawn_steps.pop(step_index, None)
+            if spawn_meta is None or row.get("status") == "ERROR":
                 continue
+            agent_type, initial_prompt = spawn_meta
             content = row.get("content")
             if not isinstance(content, str) or "logAbsoluteUri" not in content:
                 continue
@@ -649,13 +649,20 @@ def _discover_completed_subagents(
             uri_match = _SUBAGENT_LOG_URI_RE.search(content)
             if conv_match and uri_match:
                 agent_id = conv_match.group(1)
-                step_index = row.get("step_index")
+                transcript_file = _file_uri_to_path(uri_match.group(1))
+                normalized_path = transcript_file.replace("\\", "/")
+                if (
+                    not transcript_file
+                    or ".." in normalized_path.split("/")
+                    or f"/{agent_id}/.system_generated/logs/" not in normalized_path
+                ):
+                    continue
                 spawns[agent_id] = {
                     "agent_id": agent_id,
                     "agent_type": agent_type,
                     "initial_prompt": initial_prompt,
-                    "transcript_path": _file_uri_to_path(uri_match.group(1)),
-                    "spawn_step": step_index if isinstance(step_index, int) else None,
+                    "transcript_path": transcript_file,
+                    "spawn_step": step_index,
                     "started_at": created_at,
                 }
 
