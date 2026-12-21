@@ -487,7 +487,9 @@ def _upload_session_batch(session_id: str) -> None:
         upload_result = upload_batch(api_url, api_key, batch_payload)
 
     if upload_result == UPLOAD_OK:
-        record_delivered_prefix(session_id, len(pending_entries))
+        record_delivered_prefix(
+            session_id, len(pending_entries), expected_entries=pending_entries
+        )
     else:
         debug_log(
             f"upload incomplete: session_id={session_id} "
@@ -589,6 +591,7 @@ def main() -> None:
         payload_last_input = _first_string([payload.get("lastUserInput", "")]).strip()
         existing_entries = read_batch(session_id)
         latest_start_idx, latest_start = _latest_turn_start(existing_entries)
+        prior_user_prompt_step: int | None = None
         if latest_start is not None and user_step is not None:
             latest_prompt = (
                 latest_start.get("user_prompt", "").strip()
@@ -597,23 +600,34 @@ def main() -> None:
             )
             latest_prompt_step = latest_start.get("user_prompt_step")
             latest_start_step = latest_start.get("turn_start_step")
-            if latest_prompt_step is None and (
-                isinstance(latest_start_step, int) and user_step <= latest_start_step
-            ):
-                # The USER_INPUT row for the open TurnStart had not flushed yet
-                # when that turn began; reconcile its step now so this wakeup
-                # (and subsequent wakeups) continue the active turn cleanly
-                # without deduplicating future prompts by text alone.
-                latest_start["user_prompt_step"] = user_step
-                rewrite_batch(session_id, existing_entries)
-                latest_prompt_step = user_step
-            if latest_prompt_step == user_step:
+            latest_prior_step = latest_start.get("prior_user_prompt_step")
+            if latest_prompt_step is None and isinstance(latest_start_step, int):
+                if (
+                    isinstance(latest_prior_step, int)
+                    and user_step <= latest_prior_step
+                ):
+                    if not payload_last_input or payload_last_input == latest_prompt:
+                        # Pending turn's own USER_INPUT still has not flushed;
+                        # continue the turn without adopting an earlier turn's step.
+                        return
+                    prior_user_prompt_step = user_step
+                    prompt_text = payload_last_input
+                    user_step = None
+                elif user_step <= latest_start_step:
+                    # The USER_INPUT row for the open TurnStart flushed after
+                    # TurnStart was created; reconcile its step now so this and
+                    # subsequent wakeups continue the active turn cleanly.
+                    latest_start["user_prompt_step"] = user_step
+                    rewrite_batch(session_id, existing_entries)
+                    latest_prompt_step = user_step
+            if latest_prompt_step is not None and latest_prompt_step == user_step:
                 if not payload_last_input or payload_last_input == latest_prompt:
                     # Wakeup invocation (e.g. a background subagent returning a
                     # SYSTEM_MESSAGE): no new USER_INPUT arrived, so continue
                     # the active turn instead of opening a duplicate TurnStart.
                     return
                 # Transcript has not flushed the new USER_INPUT row yet.
+                prior_user_prompt_step = user_step
                 prompt_text = payload_last_input
                 user_step = None
         if not prompt_text:
@@ -651,6 +665,8 @@ def main() -> None:
         }
         if user_step is not None:
             envelope["user_prompt_step"] = user_step
+        elif prior_user_prompt_step is not None:
+            envelope["prior_user_prompt_step"] = prior_user_prompt_step
         if project_dir:
             envelope["cwd"] = project_dir
             envelope["git_branch"] = get_git_branch(project_dir)

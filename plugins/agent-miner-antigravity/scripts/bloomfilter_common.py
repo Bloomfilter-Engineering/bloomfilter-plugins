@@ -668,30 +668,63 @@ def read_delivered_prefix(session_id: str) -> int:
     return min(recorded, _batch_record_count(session_id))
 
 
-def record_delivered_prefix(session_id: str, record_count: int) -> None:
+def record_delivered_prefix(
+    session_id: str,
+    record_count: int,
+    expected_entries: list[dict[str, Any]] | None = None,
+) -> None:
     """Record that the first *record_count* records of a batch were delivered.
 
-    Monotonic: a smaller count never lowers the mark, because a later, smaller
-    request does not un-deliver what an earlier one already sent. Failure to
-    write is not an error — the mark is an optimisation, and a missing one only
-    makes the size guard more conservative.
+    Runs under the batch file's exclusive lock so it coordinates with
+    ``rewrite_batch`` and ``_evict_batch_if_oversize``. When *expected_entries*
+    is supplied, the marker is advanced only if the leading records on disk
+    still match what was uploaded — preventing an overlapping in-flight upload
+    from restoring a stale marker after a rewrite changed record positions.
 
     Args:
         session_id: Session that was uploaded.
         record_count: How many leading records the successful request carried.
+        expected_entries: Optional uploaded prefix snapshot to verify against
+            the current locked batch before advancing the marker.
 
     Returns:
         None.
     """
     if record_count <= 0:
         return
-    highest = max(read_delivered_prefix(session_id), record_count)
+    batch_file_path = get_batch_file(session_id)
+    if not os.path.isfile(batch_file_path):
+        return
     marker_path = _delivered_marker_path(session_id)
     try:
-        with open(marker_path, "w") as marker_file:
-            marker_file.write(str(highest))
-        if platform.system() != "Windows":
-            os.chmod(marker_path, stat.S_IRUSR | stat.S_IWUSR)  # 0o600
+        with open(batch_file_path, "a+") as batch_file:
+            with _lock_file(batch_file, exclusive=True):
+                batch_file.seek(0)
+                current_entries: list[dict[str, Any]] = []
+                for raw_line in batch_file:
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        current_entries.append(json.loads(stripped))
+                    except json.JSONDecodeError:
+                        continue
+                if expected_entries is not None:
+                    if (
+                        len(current_entries) < record_count
+                        or current_entries[:record_count]
+                        != expected_entries[:record_count]
+                    ):
+                        return
+                clamped_existing = min(
+                    _read_delivered_marker(session_id), len(current_entries)
+                )
+                clamped_new = min(record_count, len(current_entries))
+                highest = max(clamped_existing, clamped_new)
+                with open(marker_path, "w") as marker_file:
+                    marker_file.write(str(highest))
+                if platform.system() != "Windows":
+                    os.chmod(marker_path, stat.S_IRUSR | stat.S_IWUSR)  # 0o600
     except OSError:
         return
 

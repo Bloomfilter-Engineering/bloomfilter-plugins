@@ -588,7 +588,7 @@ def _discover_completed_subagents(
         last_assistant_message.
     """
     spawns: dict[str, dict[str, Any]] = {}
-    pending_spawns: list[tuple[str, str]] = []
+    pending_tool_calls: list[tuple[str, str, str]] = []
     replied: dict[str, tuple[str, str]] = {}
     killed_at: dict[str, str] = {}
 
@@ -600,40 +600,48 @@ def _discover_completed_subagents(
             for tool_call in row.get("tool_calls") or []:
                 if not isinstance(tool_call, dict):
                     continue
-                tool_name = tool_call.get("name")
+                tool_name = tool_call.get("name") or ""
                 if tool_name == "invoke_subagent":
                     args = _decode_tool_args(tool_call.get("args"), compact=compact)
                     agent_type = args.get("Role") or args.get("TypeName") or "subagent"
                     initial_prompt = args.get("Prompt") or ""
-                    pending_spawns.append(
+                    pending_tool_calls.append(
                         (
+                            "invoke_subagent",
                             str(agent_type),
                             initial_prompt if isinstance(initial_prompt, str) else "",
                         )
                     )
-                elif tool_name == "manage_subagents":
-                    args = _decode_tool_args(tool_call.get("args"), compact=compact)
-                    action = args.get("Action") or args.get("action")
-                    if action == "kill":
-                        conv_ids = (
-                            args.get("ConversationIds")
-                            or args.get("conversationIds")
-                            or []
-                        )
-                        if isinstance(conv_ids, list):
-                            for cid in conv_ids:
-                                if (
-                                    isinstance(cid, str)
-                                    and cid in spawns
-                                    and cid not in replied
-                                ):
+                else:
+                    pending_tool_calls.append((str(tool_name), "", ""))
+                    if tool_name == "manage_subagents":
+                        args = _decode_tool_args(tool_call.get("args"), compact=compact)
+                        action = args.get("Action") or args.get("action")
+                        if action == "kill":
+                            conv_ids = (
+                                args.get("ConversationIds")
+                                or args.get("conversationIds")
+                                or []
+                            )
+                            if isinstance(conv_ids, list):
+                                for cid in conv_ids:
+                                    if (
+                                        isinstance(cid, str)
+                                        and cid in spawns
+                                        and cid not in replied
+                                    ):
+                                        killed_at[cid] = created_at
+                        elif action == "kill_all":
+                            for cid in spawns:
+                                if cid not in replied and cid not in killed_at:
                                     killed_at[cid] = created_at
-                    elif action == "kill_all":
-                        for cid in spawns:
-                            if cid not in replied and cid not in killed_at:
-                                killed_at[cid] = created_at
 
         elif row_type == "GENERIC":
+            if not pending_tool_calls:
+                continue
+            producer_tool, agent_type, initial_prompt = pending_tool_calls.pop(0)
+            if producer_tool != "invoke_subagent" or row.get("status") == "ERROR":
+                continue
             content = row.get("content")
             if not isinstance(content, str) or "logAbsoluteUri" not in content:
                 continue
@@ -641,9 +649,6 @@ def _discover_completed_subagents(
             uri_match = _SUBAGENT_LOG_URI_RE.search(content)
             if conv_match and uri_match:
                 agent_id = conv_match.group(1)
-                agent_type, initial_prompt = (
-                    pending_spawns.pop(0) if pending_spawns else ("subagent", "")
-                )
                 step_index = row.get("step_index")
                 spawns[agent_id] = {
                     "agent_id": agent_id,
