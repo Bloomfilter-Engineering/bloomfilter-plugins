@@ -18,6 +18,7 @@ only so existing installs keep working — new users should not install them.
 | `bloomfilter-agent-miner-cursor-unified` | Cursor on Windows, macOS, Linux, WSL | ♻️ Alias of `-cursor` | `.cursor-plugin/marketplace.json` |
 | `bloomfilter-agent-miner-cursor-windows` | Cursor on Windows | ⚠️ Deprecated | `.cursor-plugin/marketplace.json` |
 | `bloomfilter-agent-miner-copilot` | VS Code Copilot and Copilot CLI on Windows, macOS, Linux, WSL | ✅ Recommended | `.github/plugin/marketplace.json` |
+| `bloomfilter-agent-miner-antigravity` | Google Antigravity App, CLI, and IDE on Windows, macOS, Linux, WSL | ✅ Recommended | Direct install (`agy plugin install` / `~/.gemini/config/plugins/`) |
 
 ## Setup
 
@@ -33,6 +34,7 @@ Do this once on each machine before installing a plugin.
   - Codex CLI or Codex desktop app for `agent-miner-codex` (Windows, macOS, Linux, WSL).
   - Cursor 3.2.16+ with Plugins support for `bloomfilter-agent-miner-cursor` (Windows, macOS, Linux, WSL).
   - VS Code 1.115+ (Copilot extension), or the GitHub Copilot CLI, for `bloomfilter-agent-miner-copilot` (Windows, macOS, Linux, WSL).
+  - Google Antigravity App, `agy` CLI, or Antigravity IDE for `bloomfilter-agent-miner-antigravity` (Windows, macOS, Linux, WSL).
 - On **Windows**, the Claude Code and Codex plugins run their hooks through **Git Bash** when it
   is installed (falling back to PowerShell otherwise), so installing Git is recommended there.
   This does not apply to the Copilot plugin: VS Code and the Copilot CLI always run hooks through
@@ -373,6 +375,40 @@ Copy-Item -Recurse -Force `
 ```
 
 Reload Cursor after installing or copying the plugin by running **Developer: Reload Window** from the Command Palette.
+
+### Antigravity
+
+Install the single cross-platform plugin **`bloomfilter-agent-miner-antigravity`** — it runs on
+Windows, macOS, Linux, and WSL across the Antigravity App, `agy` CLI, and Antigravity IDE.
+
+Install directly from GitHub via the `agy` CLI:
+
+```bash
+agy plugin install https://github.com/Bloomfilter-Engineering/bloomfilter-plugins/tree/main/plugins/agent-miner-antigravity
+```
+
+Or install locally by copying the plugin directory into Antigravity's global plugins folder:
+
+macOS/Linux:
+
+```bash
+mkdir -p ~/.gemini/config/plugins
+rm -rf ~/.gemini/config/plugins/agent-miner-antigravity
+cp -R /path/to/bloomfilter-plugins/plugins/agent-miner-antigravity \
+  ~/.gemini/config/plugins/agent-miner-antigravity
+```
+
+Windows PowerShell:
+
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.gemini\config\plugins"
+Remove-Item -Recurse -Force "$env:USERPROFILE\.gemini\config\plugins\agent-miner-antigravity" -ErrorAction SilentlyContinue
+Copy-Item -Recurse -Force `
+  "C:\path\to\bloomfilter-plugins\plugins\agent-miner-antigravity" `
+  "$env:USERPROFILE\.gemini\config\plugins\agent-miner-antigravity"
+```
+
+Open **Plugins → Installed** in the Antigravity App (or run `agy plugin list`) to confirm `bloomfilter-agent-miner-antigravity` is enabled.
 
 ## Verify and Debug
 

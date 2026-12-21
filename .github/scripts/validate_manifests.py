@@ -14,7 +14,12 @@ VENDOR_BY_MANIFEST_DIR = {
     ".claude-plugin": "claude-code",
     ".cursor-plugin": "cursor",
     ".codex-plugin": "codex",
+    ".antigravity-plugin": "antigravity",
 }
+
+# Vendors that install directly from a GitHub subdirectory URL or local plugin
+# folder rather than a repository-root marketplace.json file.
+DIRECT_INSTALL_VENDORS = frozenset({"antigravity"})
 
 # Fields every plugin manifest must carry, plus the vendor-specific additions.
 # Kept to what the vendor documents as required AND what every current manifest
@@ -24,6 +29,7 @@ REQUIRED_PLUGIN_FIELDS_BY_VENDOR = {
     "codex": ("interface",),
     "cursor": (),
     "claude-code": (),
+    "antigravity": (),
 }
 
 # Codex is the strict vendor: it documents required values nested under
@@ -210,16 +216,17 @@ def validate_codex_extras(data: dict[str, Any], relative: str) -> None:
         require_text(interface, field, f"{relative} interface", "codex")
 
 
-def validate_plugin(plugin_dir: pathlib.Path) -> tuple[str, str | None]:
+def validate_plugin(plugin_dir: pathlib.Path) -> tuple[str, str | None, str | None]:
     """Validate one plugin's manifest and its version lockstep.
 
     Args:
         plugin_dir: A directory under ``plugins/``.
 
     Returns:
-        The plugin directory name and the name its manifest declares, so the
-        caller can cross-reference both against the marketplace listings. The
-        declared name is None when no manifest could be read.
+        The plugin directory name, the name its manifest declares, and its
+        vendor key, so the caller can cross-reference both against the
+        marketplace listings. The declared name and vendor are None when no
+        manifest could be read.
     """
     manifests = [
         path
@@ -232,7 +239,7 @@ def validate_plugin(plugin_dir: pathlib.Path) -> tuple[str, str | None]:
             f"plugins/{plugin_dir.name}: no plugin.json in any of "
             f"{', '.join(VENDOR_BY_MANIFEST_DIR)}"
         )
-        return plugin_dir.name, None
+        return plugin_dir.name, None, None
     if len(manifests) > 1:
         found = ", ".join(str(path.relative_to(REPO_ROOT)) for path in manifests)
         fail(f"plugins/{plugin_dir.name}: more than one manifest ({found})")
@@ -242,7 +249,7 @@ def validate_plugin(plugin_dir: pathlib.Path) -> tuple[str, str | None]:
     vendor = VENDOR_BY_MANIFEST_DIR[manifest.parent.name]
     data = load_json(manifest)
     if data is None:
-        return plugin_dir.name, None
+        return plugin_dir.name, None, vendor
 
     extra = REQUIRED_PLUGIN_FIELDS_BY_VENDOR.get(vendor, ())
     for field in REQUIRED_PLUGIN_FIELDS:
@@ -268,7 +275,7 @@ def validate_plugin(plugin_dir: pathlib.Path) -> tuple[str, str | None]:
             f"{relative} says '{version}' but PLUGIN_VERSION says '{stamped}'"
         )
     declared = data.get("name")
-    return plugin_dir.name, declared if isinstance(declared, str) else None
+    return plugin_dir.name, declared if isinstance(declared, str) else None, vendor
 
 
 def resolve_source(entry: dict[str, Any], label: str) -> str | None:
@@ -375,18 +382,26 @@ def main() -> int:
         print(f"no plugins directory at {PLUGINS_DIR}", file=sys.stderr)
         return 1
 
-    declared_names: dict[str, str | None] = dict(
+    plugin_results = [
         validate_plugin(plugin_dir)
         for plugin_dir in sorted(PLUGINS_DIR.iterdir())
         if plugin_dir.is_dir()
-    )
+    ]
+    declared_names: dict[str, str | None] = {
+        directory: declared for directory, declared, _ in plugin_results
+    }
+    direct_install_dirs: set[str] = {
+        directory
+        for directory, _, vendor in plugin_results
+        if vendor in DIRECT_INSTALL_VENDORS
+    }
     listed_anywhere: set[str] = set()
     for relative_path in MARKETPLACE_FILES:
         listed_anywhere |= validate_marketplace(relative_path, declared_names)
 
-    # A plugin absent from every marketplace ships to nobody. Being listed in
-    # only its own vendor's file is correct and expected.
-    for orphan in sorted(set(declared_names) - listed_anywhere):
+    # A plugin absent from every marketplace ships to nobody unless its vendor
+    # installs directly from a subdirectory URL or local plugin directory.
+    for orphan in sorted(set(declared_names) - listed_anywhere - direct_install_dirs):
         fail(f"plugins/{orphan}: not listed in any marketplace file")
 
     checked = len(declared_names)
