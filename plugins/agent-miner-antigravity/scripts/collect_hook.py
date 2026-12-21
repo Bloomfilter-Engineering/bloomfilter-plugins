@@ -346,7 +346,9 @@ def _finalize_turn_into_batch(
     )
     cleaned_entries = _strip_prior_turn_stop(existing_entries, turn_start_idx)
     if len(cleaned_entries) != len(existing_entries):
-        rewrite_batch(session_id, cleaned_entries)
+        rewrite_batch(
+            session_id, cleaned_entries, delivered_prefix_cap=turn_start_idx + 1
+        )
         existing_entries = cleaned_entries
 
     reported_subagents = _reported_subagent_ids(existing_entries)
@@ -593,7 +595,19 @@ def main() -> None:
                 if isinstance(latest_start.get("user_prompt"), str)
                 else ""
             )
-            if latest_start.get("user_prompt_step") == user_step:
+            latest_prompt_step = latest_start.get("user_prompt_step")
+            latest_start_step = latest_start.get("turn_start_step")
+            if latest_prompt_step is None and (
+                isinstance(latest_start_step, int) and user_step <= latest_start_step
+            ):
+                # The USER_INPUT row for the open TurnStart had not flushed yet
+                # when that turn began; reconcile its step now so this wakeup
+                # (and subsequent wakeups) continue the active turn cleanly
+                # without deduplicating future prompts by text alone.
+                latest_start["user_prompt_step"] = user_step
+                rewrite_batch(session_id, existing_entries)
+                latest_prompt_step = user_step
+            if latest_prompt_step == user_step:
                 if not payload_last_input or payload_last_input == latest_prompt:
                     # Wakeup invocation (e.g. a background subagent returning a
                     # SYSTEM_MESSAGE): no new USER_INPUT arrived, so continue
@@ -709,7 +723,11 @@ def main() -> None:
             )
             cleaned_entries = _strip_prior_turn_stop(existing_entries, turn_start_idx)
             if len(cleaned_entries) != len(existing_entries):
-                rewrite_batch(session_id, cleaned_entries)
+                rewrite_batch(
+                    session_id,
+                    cleaned_entries,
+                    delivered_prefix_cap=turn_start_idx + 1,
+                )
                 existing_entries = cleaned_entries
             reported_subagents = _reported_subagent_ids(existing_entries)
             parsed_turn = parse_turn(

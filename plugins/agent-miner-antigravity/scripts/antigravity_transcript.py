@@ -153,20 +153,40 @@ def _clean_tool_output(raw_content: Any) -> str:
     return cleaned
 
 
-def _decode_tool_args(raw_args: Any) -> dict[str, Any]:
+def _is_compact_transcript(resolved_path: str) -> bool:
+    """Return True when resolved_path is compact transcript.jsonl rather than transcript_full.jsonl.
+
+    Compact transcript.jsonl JSON-encodes string tool argument values (e.g. '\"foo\"'),
+    whereas transcript_full.jsonl stores native JSON values.
+
+    Args:
+        resolved_path: Resolved absolute transcript file path.
+
+    Returns:
+        True for compact transcript.jsonl, False for transcript_full.jsonl.
+    """
+    return os.path.basename(resolved_path) != "transcript_full.jsonl"
+
+
+def _decode_tool_args(raw_args: Any, compact: bool = True) -> dict[str, Any]:
     """Decode tool_calls[].args from transcript.jsonl or transcript_full.jsonl.
 
-    In compact transcript.jsonl, string argument values are JSON-encoded strings
-    (e.g. '\"foo\"'). This normalizes both forms to plain Python values.
+    In compact transcript.jsonl, argument values are JSON-encoded strings
+    (e.g. '\"foo\"', '[\"id\"]'). In transcript_full.jsonl, values are already
+    native JSON types and must be preserved verbatim (including strings that
+    happen to contain valid JSON like \"true\" or \"123\").
 
     Args:
         raw_args: Raw args dict from a transcript tool_calls entry.
+        compact: Whether the source file is compact transcript.jsonl.
 
     Returns:
         Normalized tool arguments dict.
     """
     if not isinstance(raw_args, dict):
         return {}
+    if not compact:
+        return dict(raw_args)
     decoded: dict[str, Any] = {}
     for key, value in raw_args.items():
         if isinstance(value, str):
@@ -411,6 +431,7 @@ def parse_turn(
         unavailable.
     """
     resolved = resolve_transcript_file(transcript_path)
+    is_compact = _is_compact_transcript(resolved)
     rows = _read_jsonl_rows(resolved)
     if not rows:
         return None
@@ -476,7 +497,7 @@ def parse_turn(
                 continue
             if tool_call.get("name") != "read_file":
                 continue
-            args = _decode_tool_args(tool_call.get("args"))
+            args = _decode_tool_args(tool_call.get("args"), compact=is_compact)
             file_path = args.get("Path") or args.get("path") or ""
             if isinstance(file_path, str):
                 match = _SKILL_PATH_RE.search(file_path)
@@ -506,7 +527,9 @@ def parse_turn(
         ]
     )
     completed_subagents = _discover_completed_subagents(
-        subagent_rows, include_unreplied=include_unreplied_subagents
+        subagent_rows,
+        include_unreplied=include_unreplied_subagents,
+        compact=is_compact,
     )
 
     return {
@@ -539,7 +562,9 @@ def _last_row_timestamp(transcript_path: str) -> str:
 
 
 def _discover_completed_subagents(
-    rows: list[dict[str, Any]], include_unreplied: bool = False
+    rows: list[dict[str, Any]],
+    include_unreplied: bool = False,
+    compact: bool = True,
 ) -> list[dict[str, Any]]:
     """Find subagents spawned in this conversation that have finished.
 
@@ -555,6 +580,7 @@ def _discover_completed_subagents(
         rows: Parent conversation transcript rows up to the turn boundary.
         include_unreplied: Whether to include unreplied spawns that have a
             transcript on disk when the parent is fully idle.
+        compact: Whether rows came from compact transcript.jsonl.
 
     Returns:
         List of dicts with agent_id, agent_type, initial_prompt,
@@ -576,7 +602,7 @@ def _discover_completed_subagents(
                     continue
                 tool_name = tool_call.get("name")
                 if tool_name == "invoke_subagent":
-                    args = _decode_tool_args(tool_call.get("args"))
+                    args = _decode_tool_args(tool_call.get("args"), compact=compact)
                     agent_type = args.get("Role") or args.get("TypeName") or "subagent"
                     initial_prompt = args.get("Prompt") or ""
                     pending_spawns.append(
@@ -586,7 +612,7 @@ def _discover_completed_subagents(
                         )
                     )
                 elif tool_name == "manage_subagents":
-                    args = _decode_tool_args(tool_call.get("args"))
+                    args = _decode_tool_args(tool_call.get("args"), compact=compact)
                     action = args.get("Action") or args.get("action")
                     if action == "kill":
                         conv_ids = (
@@ -692,6 +718,7 @@ def parse_subagent_conversation(
         Dict ``{"turns": [...]}``, or None when no turns can be parsed.
     """
     resolved = resolve_transcript_file(transcript_path)
+    is_compact = _is_compact_transcript(resolved)
     rows = _read_jsonl_rows(resolved)
     if not rows:
         return None
@@ -789,7 +816,9 @@ def parse_subagent_conversation(
                     continue
                 record = {
                     "tool_name": tool_call.get("name", ""),
-                    "tool_input": _decode_tool_args(tool_call.get("args")),
+                    "tool_input": _decode_tool_args(
+                        tool_call.get("args"), compact=is_compact
+                    ),
                     "tool_output": "",
                     "tool_call_id": f"{subagent_id or 'sub'}:{step_index}:{idx}",
                     "started_at": created_at,

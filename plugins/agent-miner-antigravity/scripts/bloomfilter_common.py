@@ -696,6 +696,35 @@ def record_delivered_prefix(session_id: str, record_count: int) -> None:
         return
 
 
+def _cap_delivered_prefix(session_id: str, max_record_count: int) -> None:
+    """Clamp a session's delivered prefix marker after a non-append rewrite.
+
+    When a rewrite removes or replaces records starting at index
+    *max_record_count*, only the untouched leading prefix remains known to be
+    delivered. Clamping prevents a stale marker from treating newly appended
+    records (e.g. a final ``Stop``) as already delivered.
+
+    Args:
+        session_id: Session whose marker is clamped.
+        max_record_count: Number of untouched leading records.
+
+    Returns:
+        None.
+    """
+    recorded = _read_delivered_marker(session_id)
+    clamped = min(recorded, max(0, max_record_count))
+    if clamped == recorded:
+        return
+    marker_path = _delivered_marker_path(session_id)
+    try:
+        with open(marker_path, "w") as marker_file:
+            marker_file.write(str(clamped))
+        if platform.system() != "Windows":
+            os.chmod(marker_path, stat.S_IRUSR | stat.S_IWUSR)  # 0o600
+    except OSError:
+        return
+
+
 def _reduce_delivered_prefix(session_id: str, removed_record_count: int) -> None:
     """Lower a session's delivered count after records leave the head of its file.
 
@@ -815,24 +844,21 @@ def _evict_batch_if_oversize(session_id: str, batch_file_size: int) -> None:
     """
     if batch_file_size <= MAX_BATCH_RETAINED_BYTES:
         return
-    # Read before the lock is taken. Counting the file's records
-    # re-opens it, and on Windows the lock below is mandatory, so
-    # doing this from inside the locked region fails and the count
-    # reads as zero — which would bound eviction to nothing.
-    delivered_count = read_delivered_prefix(session_id)
+    # Read the .sent sidecar, rewrite the batch, and reduce .sent under one
+    # exclusive batch lock so overlapping evictions cannot apply a stale count
+    # to an already-shortened file. Using _read_delivered_marker (not
+    # read_delivered_prefix) avoids re-opening the locked batch file on Windows,
+    # and _safe_eviction_limit clamps the count against the locked file's rows.
     with open(get_batch_file(session_id), "a+") as batch_file_handle:
         with _lock_file(batch_file_handle, exclusive=True):
+            delivered_count = _read_delivered_marker(session_id)
             evicted_count = _evict_locked_batch(
                 batch_file_handle,
                 BATCH_EVICTION_TARGET_BYTES,
                 session_id,
                 delivered_count,
             )
-    # Eviction may only touch records the collector has already
-    # accepted, so everything it removed was inside the delivered
-    # prefix. Leaving the mark where it was would make the records
-    # that slid into those positions read as already sent.
-    _reduce_delivered_prefix(session_id, evicted_count)
+            _reduce_delivered_prefix(session_id, evicted_count)
     if evicted_count:
         debug_log(
             f"_evict_batch_if_oversize: evicted={evicted_count} session_id={session_id}"
@@ -933,12 +959,19 @@ def read_batch(session_id: str) -> list[dict[str, Any]]:
     return entries
 
 
-def rewrite_batch(session_id: str, entries: list[dict[str, Any]]) -> None:
+def rewrite_batch(
+    session_id: str,
+    entries: list[dict[str, Any]],
+    delivered_prefix_cap: int | None = None,
+) -> None:
     """Rewrite a session batch while holding an exclusive lock.
 
     Args:
         session_id: Session whose batch file is replaced.
         entries: The entries to write, in order.
+        delivered_prefix_cap: Optional count of untouched leading records. When
+            set, clamps the ``.sent`` delivered marker inside the same exclusive
+            lock so removed or shifted records are never counted as delivered.
 
     Returns:
         None.
@@ -954,6 +987,8 @@ def rewrite_batch(session_id: str, entries: list[dict[str, Any]]) -> None:
             # lines sit in the buffer until close, which is after the lock is
             # released, so an append in that gap would be written over.
             batch_file.flush()
+            if delivered_prefix_cap is not None:
+                _cap_delivered_prefix(session_id, delivered_prefix_cap)
     if platform.system() != "Windows":
         # A batch already written must not lose its shed to a failed
         # permission change: the record is on disk either way, and the
