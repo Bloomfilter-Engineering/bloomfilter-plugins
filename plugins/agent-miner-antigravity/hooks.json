@@ -1,0 +1,49 @@
+{
+  "bloomfilter-agent-miner": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "sh ./hooks/run-hook.sh SessionStart || powershell.exe -NoProfile -ExecutionPolicy Bypass -File hooks\\run-hook.ps1 SessionStart",
+        "timeout": 15
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "sh ./hooks/run-hook.sh PreInvocation || powershell.exe -NoProfile -ExecutionPolicy Bypass -File hooks\\run-hook.ps1 PreInvocation",
+        "timeout": 15
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh ./hooks/run-hook.sh PreToolUse || powershell.exe -NoProfile -ExecutionPolicy Bypass -File hooks\\run-hook.ps1 PreToolUse",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh ./hooks/run-hook.sh PostToolUse || powershell.exe -NoProfile -ExecutionPolicy Bypass -File hooks\\run-hook.ps1 PostToolUse",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "sh ./hooks/run-hook.sh Stop || powershell.exe -NoProfile -ExecutionPolicy Bypass -File hooks\\run-hook.ps1 Stop",
+        "timeout": 30
+      }
+    ]
+  }
+}

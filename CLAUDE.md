@@ -1,6 +1,6 @@
 # bloomfilter-plugins
 
-Monorepo of Bloomfilter "agent-miner" plugins that capture agent activity from four
+Monorepo of Bloomfilter "agent-miner" plugins that capture agent activity from five
 coding-assistant runtimes. Each runtime has **one cross-platform plugin** covering Windows, macOS,
 Linux, and WSL. The `-windows` variants are deprecated and kept only so existing installs keep
 working — never install one alongside its cross-platform replacement, or every event is captured
@@ -12,6 +12,7 @@ twice.
 | Codex | `agent-miner-codex` | `agent-miner-codex-windows` |
 | Copilot (VS Code + CLI) | `bloomfilter-agent-miner-copilot` | — |
 | Cursor | `bloomfilter-agent-miner-cursor` | `-cursor-windows` (and `-cursor-unified`, an alias) |
+| Antigravity | `bloomfilter-agent-miner-antigravity` | — |
 
 > **Install** is documented in `README.md` (Setup + Install Plugins, per runtime). This file
 > covers **uninstalling** plugins during local testing — which the README does not.
@@ -169,6 +170,26 @@ Copy-Item -Recurse -Force "C:\path\to\bloomfilter-plugins\plugins\agent-miner-cu
 
 Then run **Developer: Reload Window** in Cursor. Do not symlink — Cursor's loader did not pick up
 a symlinked plugin dir in practice.
+
+### Antigravity
+
+Remove the installed copy and re-copy (or reinstall via `agy plugin uninstall` / `agy plugin install`):
+
+macOS/Linux:
+```bash
+rm -rf ~/.gemini/config/plugins/agent-miner-antigravity
+cp -R /path/to/bloomfilter-plugins/plugins/agent-miner-antigravity \
+      ~/.gemini/config/plugins/agent-miner-antigravity
+```
+
+Windows (PowerShell):
+```powershell
+Remove-Item -Recurse -Force "$env:USERPROFILE\.gemini\config\plugins\agent-miner-antigravity" -ErrorAction SilentlyContinue
+Copy-Item -Recurse -Force "C:\path\to\bloomfilter-plugins\plugins\agent-miner-antigravity" `
+  "$env:USERPROFILE\.gemini\config\plugins\agent-miner-antigravity"
+```
+
+Refresh or restart the Antigravity App after manifest or `hooks.json` changes; `scripts/*.py` changes take effect on the next hook fire.
 
 ## Shared config
 
