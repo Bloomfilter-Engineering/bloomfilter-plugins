@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import os
 import sys
 import time
@@ -32,9 +33,9 @@ from bloomfilter_common import (
     record_delivered_prefix,
     resolve_api_key,
     resolve_api_url,
-    rewrite_batch,
     select_uploadable_prefix,
     sweep_stale_batches,
+    update_batch,
     upload_batch,
     utcnow_iso,
 )
@@ -144,9 +145,9 @@ def _latest_turn_start(
     return -1, None
 
 
-def _strip_prior_turn_stop(
-    entries: list[dict[str, Any]], turn_start_idx: int
-) -> list[dict[str, Any]]:
+def _without_interim_records(
+    entries: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
     """Drop interim Stop and AgentMessage envelopes after the active TurnStart.
 
     When a turn pauses waiting on a background subagent (Stop with
@@ -156,21 +157,44 @@ def _strip_prior_turn_stop(
 
     Args:
         entries: Existing batch envelopes for this conversation.
-        turn_start_idx: Index of the active TurnStart envelope.
 
     Returns:
-        Batch entries with prior Stop/AgentMessage records for the active turn
-        removed.
+        Tuple of the entries with prior Stop/AgentMessage records for the active
+        turn removed, and how many leading entries kept their position.
     """
+    turn_start_idx, _ = _latest_turn_start(entries)
     if turn_start_idx < 0:
-        return entries
+        return entries, len(entries)
     prefix = entries[: turn_start_idx + 1]
     tail = [
         entry
         for entry in entries[turn_start_idx + 1 :]
         if entry.get("hook_event_name") not in {"Stop", "AgentMessage"}
     ]
-    return prefix + tail
+    return prefix + tail, len(prefix)
+
+
+def _with_prompt_step(
+    entries: list[dict[str, Any]], user_step: int
+) -> tuple[list[dict[str, Any]], None]:
+    """Record the transcript step of the active turn's prompt on its TurnStart.
+
+    Args:
+        entries: Existing batch envelopes for this conversation.
+        user_step: step_index of the USER_INPUT row that opened the turn.
+
+    Returns:
+        Tuple of the entries with the active TurnStart completed, and None because
+        no entry moved.
+    """
+    turn_start_idx, turn_start = _latest_turn_start(entries)
+    if turn_start is None:
+        return entries, None
+    completed = {**turn_start, "user_prompt_step": user_step}
+    return (
+        [*entries[:turn_start_idx], completed, *entries[turn_start_idx + 1 :]],
+        None,
+    )
 
 
 def _turn_has_stop(entries: list[dict[str, Any]], turn_start_idx: int) -> bool:
@@ -226,6 +250,41 @@ def _turn_floor_for_step(
         ):
             matched_floor = received_at
     return matched_floor or default_floor
+
+
+def _reopen_turn(
+    session_id: str, latest_start: dict[str, Any] | None, only_if_open: bool = False
+) -> list[dict[str, Any]] | None:
+    """Drop a turn's interim records, unless another hook got to the turn first.
+
+    Hooks of one conversation can overlap. Between the caller's read and this
+    update a new prompt may have closed the turn and opened the next one, or the
+    turn's own Stop may have landed, so both are checked under the batch lock.
+
+    Args:
+        session_id: Conversation ID.
+        latest_start: TurnStart envelope the caller read, or None when it found none.
+        only_if_open: Also leave the turn alone when it already has a Stop.
+
+    Returns:
+        The records now in the batch, or None when the turn is not the caller's to
+        write any more.
+    """
+    turn_key = (latest_start or {}).get("turn_key")
+    is_ours = False
+
+    def change(
+        entries: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], int | None]:
+        nonlocal is_ours
+        turn_start_idx, turn_start = _latest_turn_start(entries)
+        is_ours = (turn_start or {}).get("turn_key") == turn_key and not (
+            only_if_open and _turn_has_stop(entries, turn_start_idx)
+        )
+        return _without_interim_records(entries) if is_ours else (entries, None)
+
+    entries = update_batch(session_id, change)
+    return entries if is_ours or not entries else None
 
 
 def _emit_subagents(
@@ -305,21 +364,20 @@ def _emit_subagents(
 def _finalize_turn_into_batch(
     session_id: str,
     transcript_path: str,
-    existing_entries: list[dict[str, Any]],
-    turn_start_idx: int,
     latest_start: dict[str, Any] | None,
     payload: dict[str, Any],
     received_at: str,
     end_step: int | None = None,
     include_unreplied_subagents: bool = False,
+    only_if_open: bool = False,
 ) -> None:
     """Close the active turn by writing narration, subagents, and a Stop envelope.
+
+    Writes nothing when another hook closed or replaced the turn in the meantime.
 
     Args:
         session_id: Conversation ID.
         transcript_path: Path to transcript.jsonl / transcript_full.jsonl.
-        existing_entries: Current batch entries before finalization.
-        turn_start_idx: Index of the active TurnStart envelope (-1 if absent).
         latest_start: Active TurnStart envelope dict, or None.
         payload: Stop hook payload (or synthetic payload when interrupted).
         received_at: ISO timestamp for the Stop envelope.
@@ -328,6 +386,8 @@ def _finalize_turn_into_batch(
         include_unreplied_subagents: When True (final fullyIdle Stop), emit
             spawned subagents whose transcript exists on disk even without a
             SYSTEM_MESSAGE reply.
+        only_if_open: When True (a new prompt closing the turn before it), leave
+            a turn that already has its own Stop as it is.
 
     Returns:
         None.
@@ -344,13 +404,9 @@ def _finalize_turn_into_batch(
         and isinstance(latest_start.get("received_at"), str)
         else ""
     )
-    cleaned_entries = _strip_prior_turn_stop(existing_entries, turn_start_idx)
-    if len(cleaned_entries) != len(existing_entries):
-        rewrite_batch(
-            session_id, cleaned_entries, delivered_prefix_cap=turn_start_idx + 1
-        )
-        existing_entries = cleaned_entries
-
+    existing_entries = _reopen_turn(session_id, latest_start, only_if_open)
+    if existing_entries is None:
+        return
     reported_subagents = _reported_subagent_ids(existing_entries)
     termination_reason = _first_string([payload.get("terminationReason", "")])
 
@@ -617,8 +673,13 @@ def main() -> None:
                     # The USER_INPUT row for the open TurnStart flushed after
                     # TurnStart was created; reconcile its step now so this and
                     # subsequent wakeups continue the active turn cleanly.
-                    latest_start["user_prompt_step"] = user_step
-                    rewrite_batch(session_id, existing_entries)
+                    existing_entries = update_batch(
+                        session_id,
+                        functools.partial(_with_prompt_step, user_step=user_step),
+                    )
+                    latest_start_idx, latest_start = _latest_turn_start(
+                        existing_entries
+                    )
                     latest_prompt_step = user_step
             if latest_prompt_step is not None and latest_prompt_step == user_step:
                 if not payload_last_input or payload_last_input == latest_prompt:
@@ -642,8 +703,6 @@ def main() -> None:
             _finalize_turn_into_batch(
                 session_id=session_id,
                 transcript_path=transcript_path,
-                existing_entries=existing_entries,
-                turn_start_idx=latest_start_idx,
                 latest_start=latest_start,
                 payload={
                     "conversationId": session_id,
@@ -652,6 +711,7 @@ def main() -> None:
                 },
                 received_at=received_at,
                 end_step=step_watermark,
+                only_if_open=True,
             )
 
         envelope = {
@@ -711,8 +771,7 @@ def main() -> None:
         return
 
     if hook_event_name == "Stop":
-        existing_entries = read_batch(session_id)
-        turn_start_idx, latest_start = _latest_turn_start(existing_entries)
+        _, latest_start = _latest_turn_start(read_batch(session_id))
         is_interim_stop = (
             payload.get("fullyIdle") is False
             or payload.get("continuationActive") is True
@@ -737,14 +796,9 @@ def main() -> None:
                 and isinstance(latest_start.get("received_at"), str)
                 else ""
             )
-            cleaned_entries = _strip_prior_turn_stop(existing_entries, turn_start_idx)
-            if len(cleaned_entries) != len(existing_entries):
-                rewrite_batch(
-                    session_id,
-                    cleaned_entries,
-                    delivered_prefix_cap=turn_start_idx + 1,
-                )
-                existing_entries = cleaned_entries
+            existing_entries = _reopen_turn(session_id, latest_start)
+            if existing_entries is None:
+                return
             reported_subagents = _reported_subagent_ids(existing_entries)
             parsed_turn = parse_turn(
                 transcript_path,
@@ -788,8 +842,6 @@ def main() -> None:
         _finalize_turn_into_batch(
             session_id=session_id,
             transcript_path=transcript_path,
-            existing_entries=existing_entries,
-            turn_start_idx=turn_start_idx,
             latest_start=latest_start,
             payload=payload,
             received_at=received_at,
@@ -801,5 +853,11 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except Exception:
-        pass
+    except Exception as exception:
+        try:
+            debug_log(
+                f"collect_hook: unhandled exception type={type(exception).__name__} "
+                f"message={exception!s}"
+            )
+        except Exception:
+            pass  # Never block Antigravity

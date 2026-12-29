@@ -1,7 +1,7 @@
 {
   "name": "bloomfilter-agent-miner-antigravity",
   "displayName": "Bloomfilter Agent Miner (Antigravity)",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Agent mining hooks for Bloomfilter (Google Antigravity App, CLI, and IDE on macOS, Linux, Windows, and WSL)",
   "logo": "assets/iconColorLogo.svg",
   "author": {

@@ -20,7 +20,7 @@ if platform.system() == "Windows":
 else:
     import fcntl
 
-PLUGIN_VERSION = "0.4.2"
+PLUGIN_VERSION = "0.4.3"
 DEFAULT_API_URL = "https://api.bloomfilter.app"
 DEBUG_LOG_NAME = "debug.log"
 DEBUG_LOG_TAG = "copilot"  # disambiguates plugins sharing the same log dir
@@ -401,14 +401,18 @@ def read_json_config(path: str, key: str, default: str = "") -> str:
 def bootstrap_config(plugin_root: str) -> str:
     """Copy the template config if the user config does not exist yet.
 
+    A failed copy is logged and never raised: the template only gives the user a
+    place to put a key, and the hook's own record must not be lost to it. It fails
+    on a healthy machine when several hooks start together, because Windows
+    refuses to copy onto a file another process is still writing.
+
     Args:
         plugin_root: Directory holding the packaged ``bloomfilter.config.json``
             template that seeds a first-run config.
 
     Returns:
-        Path to the user config file, whether it already existed or was created
-        by this call — absolute on the same condition as
-        :func:`get_config_dir`.
+        Path to the user config file, whether or not it exists once this
+        returns — absolute on the same condition as :func:`get_config_dir`.
     """
     config_dir = get_config_dir()
     config_file = os.path.join(config_dir, "config.json")
@@ -416,9 +420,16 @@ def bootstrap_config(plugin_root: str) -> str:
 
     if not os.path.isfile(config_file):
         secure_makedirs(config_dir)
-        shutil.copy2(template, config_file)
-        if platform.system() != "Windows":
-            os.chmod(config_file, stat.S_IRUSR | stat.S_IWUSR)  # 0o600
+        try:
+            shutil.copy2(template, config_file)
+            if platform.system() != "Windows":
+                os.chmod(config_file, stat.S_IRUSR | stat.S_IWUSR)  # 0o600
+        except OSError as exception:
+            debug_log(
+                f"bootstrap_config: config not created type={type(exception).__name__} "
+                f"message={exception!s}"
+            )
+            return config_file
         print(
             f"[bloomfilter] Created config at {config_file} — add your API key to get started.",
             file=sys.stderr,
