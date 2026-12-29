@@ -21,7 +21,7 @@ if platform.system() == "Windows":
 else:
     import fcntl
 
-PLUGIN_VERSION = "0.3.5"
+PLUGIN_VERSION = "0.3.6"
 DEFAULT_API_URL = "https://api.bloomfilter.app"
 DEBUG_LOG_NAME = "debug.log"
 DEBUG_LOG_TAG = "claude-code"  # disambiguates plugins sharing the same log dir
@@ -2420,7 +2420,35 @@ def extract_transcript_summary(transcript_path: str) -> dict[str, Any] | None:
                 continue
             turn_start_indexes.append(index)
 
-        last_user_index = turn_start_indexes[-1] if turn_start_indexes else -1
+        # Claude Code also writes user entries while a turn runs: an interruption
+        # notice, a compaction summary, the body of a skill. They carry the
+        # promptId of the prompt that opened the turn -- the prompt_id hooks
+        # receive, and what the backend keys a turn by -- so the turn begins at the
+        # first entry of the newest promptId. An entry without one stands alone.
+        turn_start_index = -1
+        for index in reversed(turn_start_indexes):
+            prompt_id = entries[index].get("promptId")
+            if turn_start_index >= 0 and (
+                not prompt_id or prompt_id != entries[turn_start_index].get("promptId")
+            ):
+                break
+            turn_start_index = index
+
+        # A long turn can begin before the window. Its tool results carry its
+        # promptId too: when one stands ahead of the first entry found above, the
+        # window opened inside this turn, and all it holds is this turn's.
+        if turn_start_indexes and turn_start_index == turn_start_indexes[0]:
+            prompt_id = entries[turn_start_index].get("promptId")
+            opening_result = next(
+                (
+                    entry
+                    for entry in entries[:turn_start_index]
+                    if entry.get("type") == "user"
+                ),
+                {},
+            )
+            if prompt_id and opening_result.get("promptId") == prompt_id:
+                turn_start_index = -1
 
         # Entries of the newest turn. When the window holds no prompt at all the
         # turn began before it: the calls are still reported on the legacy field
@@ -2428,7 +2456,7 @@ def extract_transcript_summary(transcript_path: str) -> dict[str, Any] | None:
         # to a turn we cannot name is what made one message id ship under two
         # different prompt ids across consecutive hooks.
         turn_entries = (
-            entries[last_user_index + 1 :] if last_user_index >= 0 else entries
+            entries[turn_start_index + 1 :] if turn_start_index >= 0 else entries
         )
 
         api_calls = _extract_api_calls(turn_entries)
@@ -2454,7 +2482,9 @@ def extract_transcript_summary(transcript_path: str) -> dict[str, Any] | None:
         # Seed with the turn's user-prompt timestamp (it sits just before
         # turn_entries) so the FIRST thought's duration spans from the prompt.
         previous_timestamp = (
-            entries[last_user_index].get("timestamp") if last_user_index >= 0 else None
+            entries[turn_start_index].get("timestamp")
+            if turn_start_index >= 0
+            else None
         )
         for entry in turn_entries:
             timestamp = entry.get("timestamp")

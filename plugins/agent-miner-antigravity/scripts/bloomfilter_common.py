@@ -13,7 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
-from typing import IO, Any, Iterator, TextIO
+from typing import IO, Any, Callable, Iterator, TextIO
 
 if platform.system() == "Windows":
     import msvcrt
@@ -24,7 +24,7 @@ else:
 # scripts dir on sys.path before importing either.
 from antigravity_transcript import parse_subagent_conversation
 
-PLUGIN_VERSION: str = "0.1.0"
+PLUGIN_VERSION: str = "0.1.1"
 _SUBAGENT_FIELD_CAP: int = 10_000
 DEFAULT_API_URL: str = "https://api.bloomfilter.app"
 DEBUG_LOG_NAME: str = "debug.log"
@@ -248,14 +248,18 @@ def read_json_config(config_path: str, key: str, default: str = "") -> str:
 def bootstrap_config(plugin_root: str) -> str:
     """Create the user config from the plugin template if it does not exist.
 
+    A failed copy is logged and never raised: the template only gives the user a
+    place to put a key, and the hook's own record must not be lost to it. It fails
+    on a healthy machine when several hooks start together, because Windows
+    refuses to copy onto a file another process is still writing.
+
     Args:
         plugin_root: Directory holding the packaged ``bloomfilter.config.json``
             template that seeds a first-run config.
 
     Returns:
-        Path to the user config file, whether it already existed or was created
-        by this call — absolute on the same condition as
-        :func:`get_config_dir`.
+        Path to the user config file, whether or not it exists once this
+        returns — absolute on the same condition as :func:`get_config_dir`.
     """
     config_dir = get_config_dir()
     config_file_path = os.path.join(config_dir, "config.json")
@@ -263,14 +267,20 @@ def bootstrap_config(plugin_root: str) -> str:
 
     if not os.path.isfile(config_file_path):
         secure_makedirs(config_dir)
-        if os.path.isfile(template_path):
-            shutil.copy2(template_path, config_file_path)
-        else:
-            with open(config_file_path, "w") as config_file:
-                json.dump({"api_key": "", "url": ""}, config_file, indent=2)
-                config_file.write("\n")
-        if platform.system() != "Windows":
-            os.chmod(config_file_path, stat.S_IRUSR | stat.S_IWUSR)  # 0o600
+        try:
+            if os.path.isfile(template_path):
+                shutil.copy2(template_path, config_file_path)
+            else:
+                with open(config_file_path, "w") as config_file:
+                    json.dump({"api_key": "", "url": ""}, config_file, indent=2)
+                    config_file.write("\n")
+            if platform.system() != "Windows":
+                os.chmod(config_file_path, stat.S_IRUSR | stat.S_IWUSR)  # 0o600
+        except OSError as exception:
+            debug_log(
+                f"bootstrap_config: config not created type={type(exception).__name__} "
+                f"message={exception!s}"
+            )
 
     return config_file_path
 
@@ -358,9 +368,7 @@ def read_payload() -> Any:
     Returns:
         The parsed JSON value. ``{}`` ONLY when stdin is empty or blank:
         malformed JSON is not swallowed here, ``json.loads`` raises
-        JSONDecodeError. This runtime's entrypoint catches it WITHOUT logging,
-        so a malformed payload is an invisible no-op — unlike the other
-        collectors, which record it in debug.log.
+        JSONDecodeError, which this runtime's entrypoint records in debug.log.
     """
     if platform.system() == "Windows":
         sys.stdin.reconfigure(encoding="utf-8-sig")
@@ -484,8 +492,8 @@ else:
             # failed to acquire the lock. Don't yield — callers must not proceed
             # to write without a lock or they may corrupt the JSONL batch when
             # concurrent hook subprocesses race. Restore position and re-raise;
-            # collect_hook.main() swallows exceptions at the top so the hook
-            # silently no-ops instead of writing unsafely.
+            # the entrypoint logs the exception and exits 0, so the hook records
+            # nothing instead of writing unsafely.
             if seek_position is not None:
                 try:
                     file_handle.seek(seek_position)
@@ -699,16 +707,7 @@ def record_delivered_prefix(
     try:
         with open(batch_file_path, "a+") as batch_file:
             with _lock_file(batch_file, exclusive=True):
-                batch_file.seek(0)
-                current_entries: list[dict[str, Any]] = []
-                for raw_line in batch_file:
-                    stripped = raw_line.strip()
-                    if not stripped:
-                        continue
-                    try:
-                        current_entries.append(json.loads(stripped))
-                    except json.JSONDecodeError:
-                        continue
+                current_entries = _read_locked_entries(batch_file)
                 if expected_entries is not None:
                     if (
                         len(current_entries) < record_count
@@ -979,9 +978,21 @@ def read_batch(session_id: str) -> list[dict[str, Any]]:
         return []
     with open(batch_file_path, "r") as batch_file:
         with _lock_file(batch_file, exclusive=False):
-            raw_lines = batch_file.readlines()
+            return _read_locked_entries(batch_file)
+
+
+def _read_locked_entries(batch_file: TextIO) -> list[dict[str, Any]]:
+    """Decode every valid record of an open batch file its caller has locked.
+
+    Args:
+        batch_file: The locked, readable batch file handle.
+
+    Returns:
+        The decoded entries in file order.
+    """
+    batch_file.seek(0)
     entries: list[dict[str, Any]] = []
-    for raw_line in raw_lines:
+    for raw_line in batch_file:
         stripped_line = raw_line.strip()
         if not stripped_line:
             continue
@@ -992,19 +1003,71 @@ def read_batch(session_id: str) -> list[dict[str, Any]]:
     return entries
 
 
-def rewrite_batch(
+def _write_locked_entries(batch_file: TextIO, entries: list[dict[str, Any]]) -> None:
+    """Replace the content of an open batch file its caller has locked.
+
+    Args:
+        batch_file: The exclusively locked batch file handle, opened ``a+``.
+        entries: The entries to write, in order.
+
+    Returns:
+        None.
+    """
+    batch_file.seek(0)
+    batch_file.truncate()
+    for entry in entries:
+        batch_file.write(json.dumps(entry, separators=(",", ":")) + "\n")
+    # Flush inside the lock: truncate lands at once but the rewritten
+    # lines sit in the buffer until close, which is after the lock is
+    # released, so an append in that gap would be written over.
+    batch_file.flush()
+
+
+def update_batch(
     session_id: str,
-    entries: list[dict[str, Any]],
-    delivered_prefix_cap: int | None = None,
-) -> None:
-    """Rewrite a session batch while holding an exclusive lock.
+    change: Callable[[list[dict[str, Any]]], tuple[list[dict[str, Any]], int | None]],
+) -> list[dict[str, Any]]:
+    """Read, change and write back a session batch under one exclusive lock.
+
+    Hooks run as separate processes. One that reads the batch and rewrites it
+    under a second lock writes over whatever another hook appended in between, so
+    the change is computed here from the records on disk.
+
+    Args:
+        session_id: Session whose batch file is changed.
+        change: Given the records on disk, returns the records to leave there and
+            how many leading ones kept their position, or None when all did. That
+            count clamps the ``.sent`` delivered marker, so a record that moved is
+            never counted as delivered.
+
+    Returns:
+        The records now in the batch; empty when there is no batch.
+    """
+    batch_file_path = get_batch_file(session_id)
+    if not os.path.isfile(batch_file_path):
+        return []
+    with open(batch_file_path, "a+") as batch_file:
+        with _lock_file(batch_file, exclusive=True):
+            recorded = _read_locked_entries(batch_file)
+            entries, delivered_prefix_cap = change(recorded)
+            if entries == recorded:
+                return entries
+            _write_locked_entries(batch_file, entries)
+            if delivered_prefix_cap is not None:
+                _cap_delivered_prefix(session_id, delivered_prefix_cap)
+    # A change can grow the file too, so it needs the append path's size check.
+    _evict_batch_if_oversize(session_id, _batch_file_size(session_id))
+    return entries
+
+
+def rewrite_batch(session_id: str, entries: list[dict[str, Any]]) -> None:
+    """Replace a session batch, whatever it holds, under an exclusive lock.
+
+    For a change that depends on what the batch holds, use :func:`update_batch`.
 
     Args:
         session_id: Session whose batch file is replaced.
         entries: The entries to write, in order.
-        delivered_prefix_cap: Optional count of untouched leading records. When
-            set, clamps the ``.sent`` delivered marker inside the same exclusive
-            lock so removed or shifted records are never counted as delivered.
 
     Returns:
         None.
@@ -1012,16 +1075,7 @@ def rewrite_batch(
     batch_file_path = get_batch_file(session_id)
     with open(batch_file_path, "a+") as batch_file:
         with _lock_file(batch_file, exclusive=True):
-            batch_file.seek(0)
-            batch_file.truncate()
-            for entry in entries:
-                batch_file.write(json.dumps(entry, separators=(",", ":")) + "\n")
-            # Flush inside the lock: truncate lands at once but the rewritten
-            # lines sit in the buffer until close, which is after the lock is
-            # released, so an append in that gap would be written over.
-            batch_file.flush()
-            if delivered_prefix_cap is not None:
-                _cap_delivered_prefix(session_id, delivered_prefix_cap)
+            _write_locked_entries(batch_file, entries)
     if platform.system() != "Windows":
         # A batch already written must not lose its shed to a failed
         # permission change: the record is on disk either way, and the

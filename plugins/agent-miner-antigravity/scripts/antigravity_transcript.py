@@ -218,6 +218,35 @@ def _file_uri_to_path(uri: str) -> str:
     return path
 
 
+def _compaction_model(rows: list[dict[str, Any]], step_index: int) -> str:
+    """Name the model behind a CHECKPOINT row, which carries none itself.
+
+    When the context is full, Antigravity has the model summarise it and writes
+    the answer as a CHECKPOINT row with its own token counts. In captured rows that
+    call read the previous call's whole context from cache. Gemini's caching guide
+    asks for the same model on every request to keep cache hits
+    (ai.google.dev/gemini-api/docs/caching), so the previous call's model made it.
+
+    Args:
+        rows: Parsed transcript rows for the conversation.
+        step_index: step_index of the CHECKPOINT row.
+
+    Returns:
+        The model id of the last PLANNER_RESPONSE before the row, or '' when the
+        transcript holds none.
+    """
+    for row in reversed(rows):
+        row_step = row.get("step_index")
+        if (
+            row.get("type") == "PLANNER_RESPONSE"
+            and row.get("model")
+            and isinstance(row_step, int)
+            and row_step < step_index
+        ):
+            return row["model"]
+    return ""
+
+
 def _safe_int(value: Any) -> int:
     """Coerce a non-negative integer token count safely.
 
@@ -234,6 +263,25 @@ def _safe_int(value: Any) -> int:
     if isinstance(value, float):
         return max(0, int(value))
     return 0
+
+
+def _add_token_counts(turn: dict[str, Any], row: dict[str, Any]) -> None:
+    """Add one model call's token counts to a subagent turn's totals.
+
+    Args:
+        turn: The turn being built, updated in place.
+        row: The transcript row of the call.
+
+    Returns:
+        None.
+    """
+    for field in (
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_creation_tokens",
+    ):
+        turn[field] += _safe_int(row.get(field))
 
 
 def lookup_latest_user_input(
@@ -453,11 +501,16 @@ def parse_turn(
     skills: list[dict[str, str]] = []
 
     for row in turn_rows:
-        if row.get("type") != "PLANNER_RESPONSE":
+        is_compaction = row.get("type") == "CHECKPOINT"
+        if row.get("type") != "PLANNER_RESPONSE" and not is_compaction:
             continue
         step_index = row.get("step_index", 0)
         created_at = row.get("created_at") or ""
-        model = row.get("model") or ""
+        model = (
+            _compaction_model(rows, step_index)
+            if is_compaction
+            else row.get("model") or ""
+        )
         input_tokens = _safe_int(row.get("input_tokens"))
         output_tokens = _safe_int(row.get("output_tokens"))
         cache_read_tokens = _safe_int(row.get("cache_read_tokens"))
@@ -476,6 +529,10 @@ def parse_turn(
             if effort:
                 call_entry["effort"] = effort
             api_calls.append(call_entry)
+        if is_compaction:
+            # Only its cost belongs to the turn: the summary is the model's note to
+            # itself, not an answer to the user.
+            continue
 
         thinking_text = row.get("thinking")
         if isinstance(thinking_text, str) and thinking_text.strip():
@@ -799,12 +856,7 @@ def parse_subagent_conversation(
                 if subagent_id
                 else f"step:{step_index}"
             )
-            current_turn["input_tokens"] += _safe_int(row.get("input_tokens"))
-            current_turn["output_tokens"] += _safe_int(row.get("output_tokens"))
-            current_turn["cache_read_tokens"] += _safe_int(row.get("cache_read_tokens"))
-            current_turn["cache_creation_tokens"] += _safe_int(
-                row.get("cache_creation_tokens")
-            )
+            _add_token_counts(current_turn, row)
             if created_at:
                 current_turn["ended_at"] = created_at
 
@@ -837,6 +889,16 @@ def parse_subagent_conversation(
                 }
                 current_turn["tool_calls"].append(record)
                 pending_tool_calls.append(record)
+
+        elif row_type == "CHECKPOINT":
+            # A context compaction: a model call like any other, by the same model.
+            _add_token_counts(current_turn, row)
+            if not current_turn["model"]:
+                model = _compaction_model(rows, step_index)
+                current_turn["model"] = model
+                current_turn["effort"] = extract_effort_from_model(model)
+            if created_at:
+                current_turn["ended_at"] = created_at
 
         elif row_type == "GENERIC" and pending_tool_calls:
             pending_tool_calls.pop(0)["tool_output"] = _clean_tool_output(
