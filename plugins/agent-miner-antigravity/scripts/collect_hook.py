@@ -175,20 +175,22 @@ def _without_interim_records(
 
 
 def _with_prompt_step(
-    entries: list[dict[str, Any]], user_step: int
+    entries: list[dict[str, Any]], user_step: int, turn_key: str | None
 ) -> tuple[list[dict[str, Any]], None]:
-    """Record the transcript step of the active turn's prompt on its TurnStart.
+    """Record the transcript step of a turn's prompt on its TurnStart.
 
     Args:
         entries: Existing batch envelopes for this conversation.
         user_step: step_index of the USER_INPUT row that opened the turn.
+        turn_key: Key of that turn. Another hook may have opened a newer turn
+            since the caller read the batch; the step is not the newer turn's.
 
     Returns:
-        Tuple of the entries with the active TurnStart completed, and None because
-        no entry moved.
+        Tuple of the entries, with the TurnStart completed when that turn is still
+        the active one, and None because no entry moved.
     """
     turn_start_idx, turn_start = _latest_turn_start(entries)
-    if turn_start is None:
+    if turn_start is None or turn_start.get("turn_key") != turn_key:
         return entries, None
     completed = {**turn_start, "user_prompt_step": user_step}
     return (
@@ -258,8 +260,9 @@ def _reopen_turn(
     """Drop a turn's interim records, unless another hook got to the turn first.
 
     Hooks of one conversation can overlap. Between the caller's read and this
-    update a new prompt may have closed the turn and opened the next one, or the
-    turn's own Stop may have landed, so both are checked under the batch lock.
+    update a new prompt may have closed the turn and opened the next one, the
+    turn's own Stop may have landed, or the batch may have been emptied or deleted,
+    so the turn is looked up again under the batch lock.
 
     Args:
         session_id: Conversation ID.
@@ -271,7 +274,9 @@ def _reopen_turn(
         write any more.
     """
     turn_key = (latest_start or {}).get("turn_key")
-    is_ours = False
+    # Without a batch file the change below never runs: a caller that read no turn
+    # may still write, one that did has lost it.
+    is_ours = latest_start is None
 
     def change(
         entries: list[dict[str, Any]],
@@ -284,7 +289,7 @@ def _reopen_turn(
         return _without_interim_records(entries) if is_ours else (entries, None)
 
     entries = update_batch(session_id, change)
-    return entries if is_ours or not entries else None
+    return entries if is_ours else None
 
 
 def _emit_subagents(
@@ -675,7 +680,11 @@ def main() -> None:
                     # subsequent wakeups continue the active turn cleanly.
                     existing_entries = update_batch(
                         session_id,
-                        functools.partial(_with_prompt_step, user_step=user_step),
+                        functools.partial(
+                            _with_prompt_step,
+                            user_step=user_step,
+                            turn_key=latest_start.get("turn_key"),
+                        ),
                     )
                     latest_start_idx, latest_start = _latest_turn_start(
                         existing_entries
